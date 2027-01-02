@@ -1,37 +1,491 @@
-name: Render MP4
+name: Render MP4 Universal (20 Server)
+
 on:
   workflow_dispatch:
+    inputs:
+      zip_file:
+        description: "Nama file .zip (kosongkan = otomatis cari .zip terbaru)"
+        required: false
+        default: ""
+      story_name:
+        description: "Nama folder di stories/ (kosongkan = otomatis deteksi)"
+        required: false
+        default: ""
+      fps:
+        description: "FPS video untuk hitung total frame (default: 30)"
+        required: false
+        default: "30"
+      total_frames:
+        description: "Total frame manual (kosongkan = otomatis dari durasi audio x FPS)"
+        required: false
+        default: ""
+      output_name:
+        description: "Nama file .mp4 akhir tanpa ekstensi (kosongkan = otomatis)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  actions: write
+
 jobs:
-  render:
+  prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    outputs:
+      project_dir: ${{ steps.prep.outputs.project_dir }}
+      story_name: ${{ steps.prep.outputs.story_name }}
+      output_name: ${{ steps.prep.outputs.output_name }}
+      fps: ${{ steps.prep.outputs.fps }}
+      total_frames: ${{ steps.prep.outputs.total_frames }}
+      mode: ${{ steps.prep.outputs.mode }}
+      audio_rel: ${{ steps.prep.outputs.audio_rel }}
+      extra_audio_flag: ${{ steps.prep.outputs.extra_audio_flag }}
+
     steps:
       - uses: actions/checkout@v5
-      - name: Buka paket
-        run: test -d stickman-3d || unzip -q animasi.zip
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
+
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Pasang alat
+
+      - name: Pasang alat persiapan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg unzip
+          pip install --quiet numpy==2.5.4
+
+      - name: Deteksi paket, suara, dan mode paralel
+        id: prep
+        env:
+          INPUT_ZIP: ${{ github.event.inputs.zip_file }}
+          INPUT_STORY: ${{ github.event.inputs.story_name }}
+          INPUT_FPS: ${{ github.event.inputs.fps }}
+          INPUT_FRAMES: ${{ github.event.inputs.total_frames }}
+          INPUT_OUTPUT: ${{ github.event.inputs.output_name }}
+        run: |
+          set -e
+
+          # 1. Ekstrak ZIP (jika ada)
+          ZIP_PATH=""
+          if [ -n "$INPUT_ZIP" ] && [ -f "$INPUT_ZIP" ]; then
+            ZIP_PATH="$INPUT_ZIP"
+          else
+            ZIP_PATH=$(find . -maxdepth 1 -type f -iname "*.zip" -printf "%T@ %p\n" | sort -nr | head -n 1 | cut -d' ' -f2-)
+          fi
+
+          if [ -n "$ZIP_PATH" ]; then
+            echo "Mengekstrak paket: $ZIP_PATH"
+            unzip -oq "$ZIP_PATH"
+          fi
+
+          # 2. Deteksi folder proyek (prioritas yang punya scripts/render.py, lalu package.json)
+          PROJECT_DIR=""
+          RENDER_PY=$(find . -maxdepth 3 -path "*/scripts/render.py" -not -path "./.git/*" | head -n 1)
+          if [ -n "$RENDER_PY" ]; then
+            PROJECT_DIR="${RENDER_PY%/scripts/render.py}"
+          else
+            PKG_JSON=$(find . -maxdepth 3 -name "package.json" -not -path "*/node_modules/*" -not -path "./.git/*" | head -n 1)
+            if [ -n "$PKG_JSON" ]; then
+              PROJECT_DIR=$(dirname "$PKG_JSON")
+            else
+              PROJECT_DIR="."
+            fi
+          fi
+          PROJECT_DIR="${PROJECT_DIR#./}"
+          [ -z "$PROJECT_DIR" ] && PROJECT_DIR="."
+          echo "Folder proyek: $PROJECT_DIR"
+
+          # 3. Deteksi folder story
+          STORY_NAME="$INPUT_STORY"
+          if [ -z "$STORY_NAME" ] && [ -d "$PROJECT_DIR/stories" ]; then
+            STORY_DIR_FOUND=$(find "$PROJECT_DIR/stories" -mindepth 1 -maxdepth 1 -type d | sort | head -n 1)
+            if [ -n "$STORY_DIR_FOUND" ]; then
+              STORY_NAME=$(basename "$STORY_DIR_FOUND")
+            fi
+          fi
+          echo "Story: ${STORY_NAME:-<tanpa folder stories>}"
+
+          STORY_PATH="$PROJECT_DIR"
+          if [ -n "$STORY_NAME" ] && [ -d "$PROJECT_DIR/stories/$STORY_NAME" ]; then
+            STORY_PATH="$PROJECT_DIR/stories/$STORY_NAME"
+          fi
+
+          # 4. Deteksi & konversi audio ke voice.wav (44.1kHz mono)
+          AUDIO_SRC=""
+          for candidate in \
+            "$STORY_PATH/voice.mp3" \
+            "$STORY_PATH/voice.wav" \
+            "$STORY_PATH/voice.m4a" \
+            "$STORY_PATH/voice.ogg" \
+            "$PROJECT_DIR/voice.mp3" \
+            "$PROJECT_DIR/voice.wav"; do
+            if [ -f "$candidate" ]; then
+              AUDIO_SRC="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$AUDIO_SRC" ]; then
+            AUDIO_SRC=$(find "$STORY_PATH" -maxdepth 2 -type f \( -iname "*.mp3" -o -iname "*.wav" -o -iname "*.m4a" -o -iname "*.ogg" \) | head -n 1)
+          fi
+
+          AUDIO_REL=""
+          if [ -n "$AUDIO_SRC" ]; then
+            TARGET_WAV="$STORY_PATH/voice.wav"
+            if [ "$AUDIO_SRC" != "$TARGET_WAV" ]; then
+              ffmpeg -y -i "$AUDIO_SRC" -ar 44100 -ac 1 "$TARGET_WAV"
+            fi
+            AUDIO_REL="${TARGET_WAV#./}"
+            echo "Audio master: $AUDIO_REL"
+          fi
+
+          # 5. Jalankan bangku.py jika ada
+          if [ -f "$PROJECT_DIR/scripts/bangku.py" ] && [ -n "$STORY_NAME" ]; then
+            (cd "$PROJECT_DIR" && python scripts/bangku.py "stories/$STORY_NAME")
+          fi
+
+          # 6. Hitung total frame
+          FPS="${INPUT_FPS:-30}"
+          TOTAL_FRAMES=0
+          if [[ "$INPUT_FRAMES" =~ ^[0-9]+$ ]] && [ "$INPUT_FRAMES" -gt 0 ]; then
+            TOTAL_FRAMES="$INPUT_FRAMES"
+          elif [ -n "$AUDIO_REL" ] && [ -f "$AUDIO_REL" ]; then
+            DUR=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$AUDIO_REL")
+            TOTAL_FRAMES=$(python -c "import math; print(max(1, math.ceil(float('$DUR') * float('$FPS'))))")
+          fi
+          echo "FPS: $FPS | Total frame: $TOTAL_FRAMES"
+
+          # 7. Deteksi mode paralel yang didukung render.py / Remotion
+          MODE="single"
+          EXTRA_AUDIO_FLAG=""
+          if [ -f "$PROJECT_DIR/scripts/render.py" ]; then
+            HELP_TEXT=$( (cd "$PROJECT_DIR" && python scripts/render.py --help 2>&1) || true )
+            CODE_TEXT=$(cat "$PROJECT_DIR/scripts/render.py")
+            COMBINED="$HELP_TEXT $CODE_TEXT"
+
+            if echo "$COMBINED" | grep -q -- "--frames"; then
+              MODE="frames"
+            elif echo "$COMBINED" | grep -q -- "--start-frame" && echo "$COMBINED" | grep -q -- "--end-frame"; then
+              MODE="start_end"
+            elif echo "$COMBINED" | grep -q -- "--chunk" && echo "$COMBINED" | grep -q -- "--total-chunks"; then
+              MODE="chunk"
+            elif [ -f "$PROJECT_DIR/package.json" ] && grep -qE '"(@remotion/cli|remotion)"' "$PROJECT_DIR/package.json"; then
+              MODE="remotion"
+            fi
+
+            if echo "$HELP_TEXT" | grep -q -- "--no-audio"; then
+              EXTRA_AUDIO_FLAG="--no-audio"
+            elif echo "$HELP_TEXT" | grep -q -- "--muted"; then
+              EXTRA_AUDIO_FLAG="--muted"
+            fi
+          elif [ -f "$PROJECT_DIR/package.json" ] && grep -qE '"(@remotion/cli|remotion)"' "$PROJECT_DIR/package.json"; then
+            MODE="remotion"
+          fi
+
+          if [ "$MODE" != "chunk" ] && [ "$TOTAL_FRAMES" -le 0 ]; then
+            echo "::warning::Total frame tidak terdeteksi, fallback aman ke 1 server (mode single)."
+            MODE="single"
+          fi
+          if [ "$MODE" = "single" ]; then
+            echo "::warning::scripts/render.py belum mendukung flag --frames / --start-frame / --chunk. Menjalankan di 1 server agar tidak duplikat."
+          fi
+          echo "Mode render: $MODE"
+
+          # 8. Nama file output
+          RAW_NAME="$INPUT_OUTPUT"
+          if [ -z "$RAW_NAME" ]; then
+            if [ -n "$STORY_NAME" ]; then
+              RAW_NAME="$STORY_NAME"
+            elif [ -n "$ZIP_PATH" ]; then
+              RAW_NAME=$(basename "$ZIP_PATH" .zip)
+            else
+              RAW_NAME="hasil-animasi"
+            fi
+          fi
+          OUTPUT_NAME=$(echo "$RAW_NAME" | tr ' ' '-' | tr -cd 'a-zA-Z0-9._-')
+          [ -z "$OUTPUT_NAME" ] && OUTPUT_NAME="hasil-animasi"
+
+          {
+            echo "project_dir=$PROJECT_DIR"
+            echo "story_name=$STORY_NAME"
+            echo "output_name=$OUTPUT_NAME"
+            echo "fps=$FPS"
+            echo "total_frames=$TOTAL_FRAMES"
+            echo "mode=$MODE"
+            echo "audio_rel=$AUDIO_REL"
+            echo "extra_audio_flag=$EXTRA_AUDIO_FLAG"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Kemas workspace siap render
+        run: |
+          tar -czf /tmp/workspace.tar.gz \
+            --exclude='./.git' \
+            --exclude='node_modules' \
+            --exclude='*.zip' .
+          mv /tmp/workspace.tar.gz workspace.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prepared-workspace
+          path: workspace.tar.gz
+          retention-days: 1
+
+  render-chunks:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: true
+      matrix:
+        chunk: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+
+    steps:
+      - name: Hitung rentang frame server ${{ matrix.chunk }}/20
+        id: calc
+        env:
+          CHUNK_IDX: ${{ matrix.chunk }}
+          TOTAL_CHUNKS: "20"
+          TOTAL_FRAMES: ${{ needs.prepare.outputs.total_frames }}
+          MODE: ${{ needs.prepare.outputs.mode }}
+        run: |
+          python3 - << 'EOF' >> "$GITHUB_OUTPUT"
+          import os
+
+          chunk = int(os.environ["CHUNK_IDX"])
+          total_chunks = int(os.environ["TOTAL_CHUNKS"])
+          total_frames = int(os.environ["TOTAL_FRAMES"] or "0")
+          mode = os.environ["MODE"]
+
+          part_num = f"{chunk:02d}"
+          part_file = f"part-{part_num}.mp4"
+
+          if mode == "single":
+              should_run = "true" if chunk == 1 else "false"
+              start, end = 0, max(0, total_frames - 1)
+          elif mode == "chunk":
+              should_run = "true"
+              start, end = 0, max(0, total_frames - 1)
+          else:
+              idx = chunk - 1
+              start = (idx * total_frames) // total_chunks
+              end = ((idx + 1) * total_frames) // total_chunks - 1
+              should_run = "true" if start <= end else "false"
+
+          print(f"should_run={should_run}")
+          print(f"start_frame={start}")
+          print(f"end_frame={end}")
+          print(f"part_num={part_num}")
+          print(f"part_file={part_file}")
+          EOF
+
+      - uses: actions/download-artifact@v4
+        if: steps.calc.outputs.should_run == 'true'
+        with:
+          name: prepared-workspace
+
+      - name: Ekstrak workspace
+        if: steps.calc.outputs.should_run == 'true'
+        run: tar -xzf workspace.tar.gz
+
+      - uses: actions/setup-node@v5
+        if: steps.calc.outputs.should_run == 'true'
+        with:
+          node-version: 22
+
+      - uses: actions/setup-python@v6
+        if: steps.calc.outputs.should_run == 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Pasang alat render
+        if: steps.calc.outputs.should_run == 'true'
+        env:
+          PROJECT_DIR: ${{ needs.prepare.outputs.project_dir }}
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          pip install --quiet playwright==1.63.0 numpy==2.5.4
+          python -m playwright install --with-deps chromium
+          echo "CHROME=$(python -c 'from playwright.sync_api import sync_playwright as s; p=s().start(); print(p.chromium.executable_path); p.stop()')" >> "$GITHUB_ENV"
+
+          cd "$PROJECT_DIR"
+          if [ -f "package-lock.json" ]; then
+            npm ci
+          elif [ -f "package.json" ]; then
+            npm install
+          fi
+
+      - name: Render bagian ${{ steps.calc.outputs.part_num }}/20
+        if: steps.calc.outputs.should_run == 'true'
+        env:
+          PROJECT_DIR: ${{ needs.prepare.outputs.project_dir }}
+          STORY_NAME: ${{ needs.prepare.outputs.story_name }}
+          MODE: ${{ needs.prepare.outputs.mode }}
+          START_FRAME: ${{ steps.calc.outputs.start_frame }}
+          END_FRAME: ${{ steps.calc.outputs.end_frame }}
+          CHUNK_IDX: ${{ matrix.chunk }}
+          PART_FILE: ${{ steps.calc.outputs.part_file }}
+          EXTRA_AUDIO_FLAG: ${{ needs.prepare.outputs.extra_audio_flag }}
+        run: |
+          set -e
+          OUT_PATH="$GITHUB_WORKSPACE/$PART_FILE"
+          cd "$PROJECT_DIR"
+
+          STORY_ARGS=()
+          if [ -n "$STORY_NAME" ]; then
+            STORY_ARGS+=("$STORY_NAME")
+          fi
+
+          AUDIO_ARGS=()
+          if [ -n "$EXTRA_AUDIO_FLAG" ]; then
+            AUDIO_ARGS+=("$EXTRA_AUDIO_FLAG")
+          fi
+
+          case "$MODE" in
+            frames)
+              echo "Render frame ${START_FRAME}-${END_FRAME}"
+              python scripts/render.py "${STORY_ARGS[@]}" \
+                --frames "${START_FRAME}-${END_FRAME}" \
+                "${AUDIO_ARGS[@]}" \
+                --video "$OUT_PATH"
+              ;;
+            start_end)
+              echo "Render frame ${START_FRAME} s.d. ${END_FRAME}"
+              python scripts/render.py "${STORY_ARGS[@]}" \
+                --start-frame "$START_FRAME" \
+                --end-frame "$END_FRAME" \
+                "${AUDIO_ARGS[@]}" \
+                --video "$OUT_PATH"
+              ;;
+            chunk)
+              echo "Render chunk ${CHUNK_IDX}/20"
+              python scripts/render.py "${STORY_ARGS[@]}" \
+                --chunk "$CHUNK_IDX" \
+                --total-chunks 20 \
+                "${AUDIO_ARGS[@]}" \
+                --video "$OUT_PATH"
+              ;;
+            remotion)
+              ENTRY=$(find src -maxdepth 2 \( -name "index.ts" -o -name "index.tsx" -o -name "index.js" \) 2>/dev/null | head -n 1)
+              [ -z "$ENTRY" ] && ENTRY="src/index.ts"
+              COMP_ID=$(npx remotion compositions "$ENTRY" --quiet 2>/dev/null | awk 'NF && $1 !~ /^The|Composition|Available|─|│/ {print $1; exit}')
+              [ -z "$COMP_ID" ] && COMP_ID="Main"
+              echo "Render Remotion ($COMP_ID) frame ${START_FRAME}-${END_FRAME}"
+              npx remotion render "$ENTRY" "$COMP_ID" "$OUT_PATH" \
+                --frames="${START_FRAME}-${END_FRAME}" \
+                --muted \
+                --gl=swangle \
+                --browser-executable="$CHROME"
+              ;;
+            *)
+              echo "Render mode single"
+              python scripts/render.py "${STORY_ARGS[@]}" --video "$OUT_PATH"
+              ;;
+          esac
+
+          test -s "$OUT_PATH"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.calc.outputs.should_run == 'true'
+        with:
+          name: part-${{ steps.calc.outputs.part_num }}
+          path: ${{ steps.calc.outputs.part_file }}
+          retention-days: 1
+
+  merge-release:
+    needs: [prepare, render-chunks]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Unduh workspace audio & semua potongan video
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-workspace
+          path: ws
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          merge-multiple: true
+          path: parts
+
+      - name: Pasang FFmpeg
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
-          pip install playwright==1.63.0 numpy==2.5.4
-          python -m playwright install --with-deps chromium
-          echo "CHROME=$(python -c 'from playwright.sync_api import sync_playwright as s; p=s().start(); print(p.chromium.executable_path); p.stop()')" >> "$GITHUB_ENV"
-          cd stickman-3d && npm ci
-      - name: Suara
-        working-directory: stickman-3d
+
+      - name: Gabungkan video dan audio master
+        id: merge
+        env:
+          OUTPUT_NAME: ${{ needs.prepare.outputs.output_name }}
+          AUDIO_REL: ${{ needs.prepare.outputs.audio_rel }}
+          MODE: ${{ needs.prepare.outputs.mode }}
         run: |
-          ffmpeg -y -i stories/promosi-skill/voice.mp3 -ar 44100 -ac 1 stories/promosi-skill/voice.wav
-          python scripts/bangku.py stories/promosi-skill
-      - name: Render
-        working-directory: stickman-3d
-        run: python scripts/render.py promosi-skill --video "$GITHUB_WORKSPACE/hasil.mp4"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: video-mp4
-          path: hasil.mp4
+          set -e
+          tar -xzf ws/workspace.tar.gz -C ws
+
+          ls -1 parts/part-*.mp4 | sort | while read -r f; do
+            echo "file '$PWD/$f'" >> list.txt
+          done
+          cat list.txt
+
+          COUNT=$(wc -l < list.txt)
+          if [ "$COUNT" -eq 1 ]; then
+            cp parts/part-01.mp4 merged_raw.mp4
+          else
+            if ! ffmpeg -y -f concat -safe 0 -i list.txt -c copy merged_raw.mp4; then
+              ffmpeg -y -f concat -safe 0 -i list.txt -c:v libx264 -pix_fmt yuv420p -crf 18 -preset fast merged_raw.mp4
+            fi
+          fi
+
+          FINAL_FILE="${OUTPUT_NAME}.mp4"
+          HAS_AUDIO=$(ffprobe -v error -select_streams a -show_entries stream=codec_type -of csv=p=0 merged_raw.mp4 || true)
+
+          if [ "$MODE" = "single" ] && [ -n "$HAS_AUDIO" ]; then
+            ffmpeg -y -i merged_raw.mp4 -c copy -movflags +faststart "$FINAL_FILE"
+          elif [ -n "$AUDIO_REL" ] && [ -f "ws/$AUDIO_REL" ]; then
+            ffmpeg -y -i merged_raw.mp4 -i "ws/$AUDIO_REL" \
+              -map 0:v:0 -map 1:a:0 \
+              -c:v copy -c:a aac -b:a 192k \
+              -shortest -movflags +faststart "$FINAL_FILE"
+          else
+            ffmpeg -y -i merged_raw.mp4 -c copy -movflags +faststart "$FINAL_FILE"
+          fi
+
+          ls -lh "$FINAL_FILE"
+          echo "final_file=$FINAL_FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Rilis MP4 ke GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FINAL_FILE: ${{ steps.merge.outputs.final_file }}
+          OUTPUT_NAME: ${{ needs.prepare.outputs.output_name }}
+          MODE: ${{ needs.prepare.outputs.mode }}
+          FPS: ${{ needs.prepare.outputs.fps }}
+          TOTAL_FRAMES: ${{ needs.prepare.outputs.total_frames }}
+        run: |
+          set -e
+          TAG="render-${OUTPUT_NAME}-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" "$FINAL_FILE" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Render ${OUTPUT_NAME} (#${GITHUB_RUN_NUMBER})" \
+            --notes "Mode: ${MODE} | Frame: ${TOTAL_FRAMES} | FPS: ${FPS}"
+
+          DL_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${FINAL_FILE}"
+          {
+            echo "### Render Selesai"
+            echo "- **File:** \`${FINAL_FILE}\`"
+            echo "- **Mode:** \`${MODE}\`"
+            echo "- **Unduh langsung:** [${FINAL_FILE}](${DL_URL})"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Bersihkan artifact sementara
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IDS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" --jq '.artifacts[].id' || true)
+          for id in $IDS; do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}" || true
+          done
